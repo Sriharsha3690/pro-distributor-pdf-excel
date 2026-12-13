@@ -1,247 +1,220 @@
 import re
+from datetime import datetime
 from io import BytesIO
 
 import fitz
 import pandas as pd
 import streamlit as st
-from openpyxl.styles import Font, PatternFill, Alignment
 
-st.set_page_config(page_title="Pro Distributor | Sales Converter", page_icon="📦", layout="wide")
+st.set_page_config(page_title="Pro Distributor PDF to Excel", page_icon="📄", layout="wide")
 
 COLUMNS = [
     "Invoice No", "Invoice Date", "Customer Code", "Customer Name",
-    "Customer Mobile", "Customer GSTIN", "Customer Address",
-    "HSN", "Item Name", "Qty", "MRP", "Rate", "Disc Amt", "CD %",
-    "Taxable Amount", "CGST %", "CGST Amount", "SGST %", "SGST Amount",
-    "CESS Amount", "Net Amount"
+    "Customer Mobile", "Customer GSTIN", "Customer Address", "HSN",
+    "Item Name", "Qty", "MRP", "Rate", "Disc Amt", "CD %",
+    "Taxable Amount", "CGST %", "CGST Amount", "SGST %",
+    "SGST Amount", "CESS Amount", "Net Amount"
 ]
 
-NUM_RE = re.compile(r"(?<![A-Za-z])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?")
 
-def clean_lines(text):
-    return [line.strip() for line in text.splitlines() if line.strip()]
+def words_in_band(words, y, tol=2.5):
+    return [w for w in words if abs(((w[1] + w[3]) / 2) - y) <= tol]
 
-def value_after_label(lines, label):
-    for i, line in enumerate(lines):
-        if line.rstrip(":").strip().lower() == label.lower():
-            for candidate in lines[i + 1:i + 8]:
-                candidate = candidate.strip(" :")
-                if candidate and candidate not in {
-                    ":", "Original For Customer", "Credit"
-                }:
-                    return candidate
-    return ""
 
-def parse_customer_block(text):
-    # The consignee block contains the actual billed/shipped customer details.
-    if "Details of Consignee" not in text:
-        return "", "", "", "", ""
-    block = text.split("Details of Consignee", 1)[1].split("IRN NO.", 1)[0]
-    lines = clean_lines(block)
+def join_words(items):
+    return " ".join(w[4] for w in sorted(items, key=lambda z: z[0])).strip()
 
-    name = ""
-    code = ""
-    for line in lines:
-        m = re.match(r"^(.*?)\s+\(([A-Za-z0-9]+)\s*\)?$", line)
-        if m and len(m.group(1).strip()) > 2:
-            name, code = m.group(1).strip(), m.group(2).strip()
-            break
 
-    gstin = ""
-    gst_match = re.search(r"GSTIN\s*NO\.?\s*:?\s*([0-9A-Z]{15})", block, re.I)
-    if not gst_match:
-        gst_match = re.search(r"GSTIN\s*NO\.?\s*:?\s*\n\s*([0-9A-Z]{15})", block, re.I)
-    if gst_match:
-        gstin = gst_match.group(1)
+def first_match(pattern, text, flags=re.I):
+    m = re.search(pattern, text, flags)
+    return m.group(1).strip() if m else ""
 
-    phones = re.findall(r"(?<!\d)\d{10}(?!\d)", block)
-    mobile = phones[0] if phones else ""
 
-    # Keep address lines, skipping labels, customer name repeats, GST/mobile/state metadata.
+def parse_page(page, filename, page_no):
+    words = page.get_text("words")
+    full_text = page.get_text("text")
+    out = []
+    warnings = []
+
+    # Invoice number and date are in a fixed block on the right of this invoice template.
+    inv_no = join_words([w for w in words if 422 <= w[0] <= 560 and 42 <= w[1] <= 55])
+    inv_date = join_words([w for w in words if 422 <= w[0] <= 560 and 55 <= w[1] <= 67])
+    inv_no = re.sub(r"\s+", "", inv_no)
+    inv_date = re.sub(r"\s+", "", inv_date)
+    if not re.fullmatch(r"\d+", inv_no or ""):
+        warnings.append("Invoice number could not be confidently read")
+        inv_no = ""
+    try:
+        datetime.strptime(inv_date, "%d/%m/%Y")
+    except Exception:
+        warnings.append("Invoice date could not be confidently read")
+        inv_date = ""
+
+    # Consignee/customer identity and contact fields.
+    name_band = [w for w in words if 140 <= w[1] <= 158 and 18 <= w[0] <= 330]
+    name_line = join_words(name_band)
+    code = first_match(r"\(([A-Z0-9]{4,})\)", name_line)
+    customer_name = re.sub(r"\s*\([A-Z0-9]{4,}\)\s*$", "", name_line).strip()
+    mobile = join_words([w for w in words if 190 <= w[1] <= 204 and 85 <= w[0] <= 180])
+    mobile = re.sub(r"\D", "", mobile)
+    if not re.fullmatch(r"\d{10}", mobile or ""):
+        mobile = ""
+    gst_candidates = []
+    for w in words:
+        if 202 <= w[1] <= 218:
+            candidate = re.sub(r"\s", "", w[4]).upper()
+            if re.fullmatch(r"[0-9]{2}[A-Z0-9]{13}", candidate) and candidate != "36AIKPP6111D1ZG":
+                gst_candidates.append(candidate)
+    customer_gstin = gst_candidates[0] if gst_candidates else ""
+
+    # Address: use the shipped-to address lines only, excluding the customer name and labels.
     address_lines = []
-    for line in lines:
-        if line == ":" or "Details of" in line:
-            continue
-        if name and name.lower() in line.lower():
-            continue
-        if re.search(r"GSTIN|Phone No|State Name|PAN No|Salesman|Beat Name|Telangana", line, re.I):
-            continue
-        if re.fullmatch(r"[0-9A-Z]{15}|\d{10}", line):
-            continue
-        if re.fullmatch(r"\([A-Za-z0-9]+\)", line):
-            continue
-        # Ignore the section heading fragment.
-        if "shipped to" in line.lower():
-            continue
-        address_lines.append(line.strip(" ,:"))
-    address = ", ".join(x for x in address_lines if x).strip(" ,")
-    return code, name, mobile, gstin, address
+    for y in (167, 179):
+        line = join_words([w for w in words_in_band(words, y, 2.7) if w[0] >= 340])
+        line = re.sub(r"\s+", " ", line).strip(" ,")
+        if line and not re.search(r"^(State|GSTIN|Phone|PAN|Telangana)\b", line, re.I):
+            address_lines.append(line)
+    customer_address = ", ".join(address_lines)
 
-def parse_product_rows(table_text, invoice, customer):
-    # Product description can wrap across lines. HSN starts each product's numeric block.
-    matches = list(re.finditer(r"(?<!\d)(\d{8})(?!\d)", table_text))
-    rows = []
-    for idx, match in enumerate(matches):
-        start = 0 if idx == 0 else matches[idx - 1].end()
-        desc_chunk = table_text[start:match.start()]
-        desc_lines = clean_lines(desc_chunk)
-        # Strip table headings and the serial number; retain all wrapped description lines.
-        desc_lines = [
-            re.sub(r"^\d+\s+", "", line).strip()
-            for line in desc_lines
-            if not re.search(r"Product Description|Sr\.|No\.", line, re.I)
-        ]
-        description = " ".join(x for x in desc_lines if x)
-        description = re.sub(r"\s+", " ", description).strip()
-        if not description:
+    # Item rows: each row is anchored by an 8-digit HSN in the HSN column.
+    hsn_words = [w for w in words if 175 <= w[0] <= 228 and 278 <= w[1] <= 625 and re.fullmatch(r"\d{8}", w[4])]
+    seen_y = []
+    for hw in sorted(hsn_words, key=lambda z: z[1]):
+        y = (hw[1] + hw[3]) / 2
+        if any(abs(y - old) < 4 for old in seen_y):
             continue
+        seen_y.append(y)
+        row = words_in_band(words, y, 2.8)
+        def col(a, b):
+            return join_words([w for w in row if a <= w[0] < b])
+        item_words = [w for w in words if 36 <= w[0] < 178 and abs(((w[1] + w[3]) / 2) - y) <= 8]
+        item_name = " ".join(w[4] for w in sorted(item_words, key=lambda z: (z[1], z[0])))
+        hsn = hw[4]
+        qty = col(228, 260)
+        mrp = col(260, 295)
+        rate = col(295, 330)
+        disc = col(330, 360)
+        cd = col(360, 388)
+        taxable = col(388, 423)
+        cgst_pct = col(423, 450)
+        cgst_amt = col(450, 480)
+        sgst_pct = col(480, 505)
+        sgst_amt = col(505, 535)
+        net = col(535, 580)
 
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(table_text)
-        numeric_block = table_text[match.end():end]
-        nums = [float(x.replace(",", "")) for x in NUM_RE.findall(numeric_block)]
-
-        # Table row fields: Qty, MRP, Rate, Disc, optional CD, Taxable,
-        # CGST %, CGST Amt, SGST %, SGST Amt, Net Amt.
-        if len(nums) >= 11:
-            qty, mrp, rate, disc, cd, taxable, cgst_pct, cgst_amt, sgst_pct, sgst_amt, net = nums[:11]
-        elif len(nums) == 10:
-            qty, mrp, rate, disc, taxable, cgst_pct, cgst_amt, sgst_pct, sgst_amt, net = nums
-            cd = ""
-        else:
+        # Clean row number at the start of product description.
+        item_name = re.sub(r"^\d+\s+", "", item_name).strip()
+        # Remove accidental table header fragments; never treat them as products.
+        if not item_name or re.search(r"Product Description|Sr\.? No", item_name, re.I):
+            warnings.append(f"Page {page_no}: product description unclear near row y={y:.1f}")
             continue
-
-        rows.append({
-            "Invoice No": invoice["invoice_no"],
-            "Invoice Date": invoice["invoice_date"],
-            "Customer Code": customer["code"],
-            "Customer Name": customer["name"],
-            "Customer Mobile": customer["mobile"],
-            "Customer GSTIN": customer["gstin"],
-            "Customer Address": customer["address"],
-            "HSN": match.group(1),
-            "Item Name": description,
-            "Qty": qty,
-            "MRP": mrp,
-            "Rate": rate,
-            "Disc Amt": disc,
-            "CD %": cd,
-            "Taxable Amount": taxable,
-            "CGST %": cgst_pct,
-            "CGST Amount": cgst_amt,
-            "SGST %": sgst_pct,
-            "SGST Amount": sgst_amt,
-            "CESS Amount": 0.0,
+        out.append({
+            "Invoice No": inv_no, "Invoice Date": inv_date,
+            "Customer Code": code, "Customer Name": customer_name,
+            "Customer Mobile": mobile, "Customer GSTIN": customer_gstin,
+            "Customer Address": customer_address, "HSN": hsn,
+            "Item Name": item_name, "Qty": qty, "MRP": mrp,
+            "Rate": rate, "Disc Amt": disc, "CD %": cd,
+            "Taxable Amount": taxable, "CGST %": cgst_pct,
+            "CGST Amount": cgst_amt, "SGST %": sgst_pct,
+            "SGST Amount": sgst_amt, "CESS Amount": "",
             "Net Amount": net,
+            "_source": f"{filename} / page {page_no}"
         })
-    return rows
 
-def parse_invoice_page(text, page_number):
-    lines = clean_lines(text)
-    invoice_no = value_after_label(lines, "Invoice No.")
-    invoice_date = value_after_label(lines, "Invoice Date")
-    if not re.fullmatch(r"\d+", invoice_no or ""):
-        invoice_no = ""
-    if not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", invoice_date or ""):
-        invoice_date = ""
+    if not out:
+        warnings.append(f"Page {page_no}: no product rows detected")
+    return out, warnings
 
-    customer = dict(zip(
-        ["code", "name", "mobile", "gstin", "address"],
-        parse_customer_block(text)
-    ))
 
-    if "Product Description" not in text:
-        return [], f"Page {page_number}: product table heading was not found."
-    table_text = text.split("Product Description", 1)[1]
-    if "TOTAL ( IN WORDS )" in table_text:
-        table_text = table_text.split("TOTAL ( IN WORDS )", 1)[0]
+def extract_pdfs(uploaded_files):
+    records, warnings = [], []
+    for uploaded in uploaded_files:
+        data = uploaded.getvalue()
+        try:
+            doc = fitz.open(stream=data, filetype="pdf")
+        except Exception as exc:
+            warnings.append(f"{uploaded.name}: unable to open PDF ({exc})")
+            continue
+        for idx, page in enumerate(doc, start=1):
+            if not page.get_text("text").strip():
+                warnings.append(f"{uploaded.name}, page {idx}: no selectable text found. This scanned page needs OCR; it was not imported.")
+                continue
+            if not re.search(r"\bMRP\b", page.get_text("text"), re.I):
+                warnings.append(f"{uploaded.name}, page {idx}: invoice table does not match the tested MRP-column layout; page skipped to prevent shifted values.")
+                continue
+            rows, page_warnings = parse_page(page, uploaded.name, idx)
+            records.extend(rows)
+            warnings.extend(f"{uploaded.name}: {w}" for w in page_warnings)
+    return records, warnings
 
-    invoice = {"invoice_no": invoice_no, "invoice_date": invoice_date}
-    rows = parse_product_rows(table_text, invoice, customer)
-    if not rows:
-        return [], f"Page {page_number}: no product rows could be confidently extracted."
-    if not invoice_no or not invoice_date or not customer["name"]:
-        return rows, f"Page {page_number}: invoice/customer header needs manual review."
-    return rows, ""
 
 def make_excel(df):
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.reindex(columns=COLUMNS).to_excel(writer, sheet_name="Sales_Items", index=False)
-        ws = writer.sheets["Sales_Items"]
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        df[COLUMNS].to_excel(writer, index=False, sheet_name="Sales_Items")
+        ws = writer.book["Sales_Items"]
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
-        ws.row_dimensions[1].height = 32
-        for cell in ws[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor="17365D")
-            cell.alignment = Alignment(wrap_text=True, vertical="center")
-        for col in ws.columns:
-            width = min(max(max(len(str(c.value or "")) for c in col) + 2, 12), 34)
-            ws.column_dimensions[col[0].column_letter].width = width
-    return output.getvalue()
+        for column_cells in ws.columns:
+            letter = column_cells[0].column_letter
+            max_len = max((len(str(c.value)) if c.value is not None else 0) for c in column_cells)
+            ws.column_dimensions[letter].width = min(max(max_len + 2, 12), 32)
+    buffer.seek(0)
+    return buffer
 
-def main():
-    st.title("📦 Pro Distributor")
-    st.header("🧾 Sales PDF Converter")
-    st.caption("Convert sales invoices into one Excel file with the approved Sales_Items sheet.")
-    st.info("Upload selectable-text Venkateshwara Enterprises A4 invoice PDFs. Check the preview carefully before using the Excel for import.")
 
-    uploaded = st.file_uploader(
-        "Upload one PDF containing multiple invoices, or select multiple PDFs",
-        type=["pdf"], accept_multiple_files=True
-    )
+st.title("Pro Distributor – PDF to Excel Converter")
+st.caption("Sales invoice converter · One Excel sheet: Sales_Items")
+st.info("Upload text-based sales invoice PDFs. Extracted rows are shown for review before Excel download. Scanned/image-only pages are skipped rather than guessed.")
 
-    if uploaded and st.button("Extract invoices", type="primary"):
-        all_rows, warnings = [], []
-        total_pages = 0
-        opened = []
-        for file in uploaded:
-            try:
-                doc = fitz.open(stream=file.getvalue(), filetype="pdf")
-                opened.append((file.name, doc))
-                total_pages += len(doc)
-            except Exception as exc:
-                warnings.append(f"{file.name}: Could not open PDF: {exc}")
-
-        progress = st.progress(0)
-        done = 0
-        for filename, doc in opened:
-            for page_index, page in enumerate(doc):
-                page_text = page.get_text("text")
-                if not page_text.strip():
-                    warnings.append(f"{filename}, page {page_index + 1}: scanned/image PDF; OCR is not enabled yet.")
-                else:
-                    rows, warning = parse_invoice_page(page_text, page_index + 1)
-                    for row in rows:
-                        all_rows.append(row)
-                    if warning:
-                        warnings.append(f"{filename}, page {page_index + 1}: {warning}")
-                done += 1
-                progress.progress(done / max(total_pages, 1))
-
-        st.session_state["sales_rows"] = all_rows
+uploaded_files = st.file_uploader("Upload one or more Sales PDF files", type=["pdf"], accept_multiple_files=True)
+if uploaded_files:
+    if st.button("Extract Sales Data", type="primary"):
+        with st.spinner("Reading invoices and extracting item rows..."):
+            records, warnings = extract_pdfs(uploaded_files)
+        st.session_state["sales_records"] = records
         st.session_state["sales_warnings"] = warnings
+        st.session_state["sales_file_names"] = [f.name for f in uploaded_files]
 
-    rows = st.session_state.get("sales_rows", [])
+if "sales_records" in st.session_state:
+    records = st.session_state["sales_records"]
     warnings = st.session_state.get("sales_warnings", [])
-    if warnings:
-        with st.expander(f"Review warnings ({len(warnings)})", expanded=True):
-            for warning in warnings:
-                st.warning(warning)
-
-    if rows:
-        df = pd.DataFrame(rows).reindex(columns=COLUMNS)
-        st.success(f"Extracted {len(df)} product rows. Review the data before downloading.")
-        edited = st.data_editor(df, use_container_width=True, num_rows="dynamic", key="sales_preview")
-        st.download_button(
-            "⬇️ Download Sales_Items Excel",
-            data=make_excel(edited),
-            file_name="Pro_Distributor_Sales_Items.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary"
+    st.divider()
+    st.subheader("Extraction review")
+    if records:
+        df = pd.DataFrame(records)
+        for col in COLUMNS:
+            if col not in df.columns:
+                df[col] = ""
+        # Show editable import columns only; internal source column is retained separately.
+        edited = st.data_editor(
+            df[COLUMNS], use_container_width=True, hide_index=True,
+            num_rows="dynamic", key="sales_editor"
         )
-    elif uploaded:
-        st.caption("No product rows extracted yet. Check the warnings above.")
+        st.write(f"Detected **{len(edited)} product rows** from the uploaded PDFs.")
+        critical = [c for c in ["Invoice No", "Invoice Date", "Customer Name", "HSN", "Item Name", "Qty", "Rate", "Taxable Amount", "Net Amount"] if c in edited.columns]
+        missing_by_col = {c: int(edited[c].fillna("").astype(str).str.strip().eq("").sum()) for c in critical}
+        missing = {k: v for k, v in missing_by_col.items() if v}
+        if missing:
+            st.warning("Some required fields are blank. Review and correct them before importing: " + ", ".join(f"{k}: {v}" for k, v in missing.items()))
+        else:
+            st.success("Required fields are populated. Please verify the preview against the original PDF before downloading.")
+        confirm = st.checkbox("I checked the extracted rows against the original PDF and confirm they are correct.")
+        if confirm:
+            excel = make_excel(edited)
+            st.download_button("Download Sales_Items.xlsx", data=excel,
+                               file_name="Pro_Distributor_Sales_Items.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               type="primary")
+        else:
+            st.caption("Download is enabled only after you confirm the reviewed data.")
+    else:
+        st.error("No sales item rows were extracted. Check that the PDF contains selectable text and matches the supported invoice layout.")
+    if warnings:
+        with st.expander(f"Warnings ({len(warnings)})", expanded=True):
+            for warning in warnings:
+                st.write("• " + warning)
 
-if __name__ == "__main__":
-    main()
+st.divider()
+st.caption("This tool creates an Excel file only. It does not post sales, change stock, or update customer outstanding balances.")
