@@ -4,6 +4,7 @@ from io import BytesIO
 import fitz
 import pandas as pd
 import streamlit as st
+from openpyxl.styles import Font, PatternFill, Alignment
 
 st.set_page_config(page_title="Pro Distributor | Sales Converter", page_icon="📦", layout="wide")
 
@@ -15,93 +16,115 @@ COLUMNS = [
     "CESS Amount", "Net Amount"
 ]
 
-NUMBER = re.compile(r"(?<![A-Za-z])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?")
+NUM_RE = re.compile(r"(?<![A-Za-z])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?")
 
-def first(pattern, text, default=""):
-    match = re.search(pattern, text, re.I | re.M)
-    return match.group(1).strip() if match else default
+def clean_lines(text):
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
-def parse_invoice_page(text, page_number):
-    # This first version is tailored to the Venkateshwara Enterprises A4 invoice layout.
-    invoice_no = first(r"Invoice No\.?\s*:\s*\n?\s*(\d+)", text)
-    invoice_date = first(r"Invoice Date\s*:\s*\n?\s*([0-9]{1,2}/[0-9]{1,2}/[0-9]{4})", text)
+def value_after_label(lines, label):
+    for i, line in enumerate(lines):
+        if line.rstrip(":").strip().lower() == label.lower():
+            for candidate in lines[i + 1:i + 8]:
+                candidate = candidate.strip(" :")
+                if candidate and candidate not in {
+                    ":", "Original For Customer", "Credit"
+                }:
+                    return candidate
+    return ""
 
-    # Consignee line commonly contains CUSTOMER NAME (CUSTOMER CODE).
-    consignee = first(
-        r"Details of Consignee.*?\n(.*?)\n",
-        text
-    )
-    if not consignee:
-        consignee = first(r"\n([^\n]+?)\s+\(([A-Za-z0-9]+\)\s*$", text)
+def parse_customer_block(text):
+    # The consignee block contains the actual billed/shipped customer details.
+    if "Details of Consignee" not in text:
+        return "", "", "", "", ""
+    block = text.split("Details of Consignee", 1)[1].split("IRN NO.", 1)[0]
+    lines = clean_lines(block)
 
-    code_match = re.search(r"^(.*?)\s*\(([A-Za-z0-9]+)\)\s*$", consignee)
-    customer_name = code_match.group(1).strip() if code_match else consignee.strip()
-    customer_code = code_match.group(2).strip() if code_match else ""
+    name = ""
+    code = ""
+    for line in lines:
+        m = re.match(r"^(.*?)\s+\(([A-Za-z0-9]+)\s*\)?$", line)
+        if m and len(m.group(1).strip()) > 2:
+            name, code = m.group(1).strip(), m.group(2).strip()
+            break
 
-    customer_gstin = first(r"GSTIN NO\.?\s*:\s*\n?\s*([0-9A-Z]{15})", text)
-    customer_mobile = first(r"(?m)^(\d{10})$", text)
+    gstin = ""
+    gst_match = re.search(r"GSTIN\s*NO\.?\s*:?\s*([0-9A-Z]{15})", block, re.I)
+    if not gst_match:
+        gst_match = re.search(r"GSTIN\s*NO\.?\s*:?\s*\n\s*([0-9A-Z]{15})", block, re.I)
+    if gst_match:
+        gstin = gst_match.group(1)
 
-    # Address is taken from the consignee block; retain the visible lines, without guessing.
-    address = ""
-    if "Details of Consignee" in text:
-        block = text.split("Details of Consignee", 1)[1].split("IRN NO.", 1)[0]
-        lines = [x.strip(" :") for x in block.splitlines() if x.strip()]
-        address_lines = []
-        for line in lines:
-            if customer_name and customer_name in line:
-                continue
-            if "GSTIN" in line or "Phone No" in line or "State Name" in line or "PAN No" in line:
-                continue
-            if re.fullmatch(r"[0-9A-Z]{15}", line) or re.fullmatch(r"\d{10}", line):
-                continue
-            if line in (":",):
-                continue
-            address_lines.append(line)
-        address = ", ".join(address_lines[:4]).strip(" ,")
+    phones = re.findall(r"(?<!\d)\d{10}(?!\d)", block)
+    mobile = phones[0] if phones else ""
 
-    # Product table starts after its column headings and ends before the invoice total.
-    if "Product Description" not in text or "TOTAL ( IN WORDS )" not in text:
-        return [], f"Page {page_number}: product table boundaries were not found."
-    table_text = text.split("Product Description", 1)[1].split("TOTAL ( IN WORDS )", 1)[0]
-
-    hsn_matches = list(re.finditer(r"(?<!\d)(\d{8})(?!\d)", table_text))
-    rows = []
-    for idx, hsn_match in enumerate(hsn_matches):
-        prefix_start = 0 if idx == 0 else hsn_matches[idx - 1].end()
-        description_part = table_text[prefix_start:hsn_match.start()]
-        # Use the last non-empty line before HSN as the product description; remove serial number.
-        desc_lines = [x.strip() for x in description_part.splitlines() if x.strip()]
-        if not desc_lines:
+    # Keep address lines, skipping labels, customer name repeats, GST/mobile/state metadata.
+    address_lines = []
+    for line in lines:
+        if line == ":" or "Details of" in line:
             continue
-        description = desc_lines[-1]
-        description = re.sub(r"^\d+\s*", "", description).strip()
+        if name and name.lower() in line.lower():
+            continue
+        if re.search(r"GSTIN|Phone No|State Name|PAN No|Salesman|Beat Name|Telangana", line, re.I):
+            continue
+        if re.fullmatch(r"[0-9A-Z]{15}|\d{10}", line):
+            continue
+        if re.fullmatch(r"\([A-Za-z0-9]+\)", line):
+            continue
+        # Ignore the section heading fragment.
+        if "shipped to" in line.lower():
+            continue
+        address_lines.append(line.strip(" ,:"))
+    address = ", ".join(x for x in address_lines if x).strip(" ,")
+    return code, name, mobile, gstin, address
+
+def parse_product_rows(table_text, invoice, customer):
+    # Product description can wrap across lines. HSN starts each product's numeric block.
+    matches = list(re.finditer(r"(?<!\d)(\d{8})(?!\d)", table_text))
+    rows = []
+    for idx, match in enumerate(matches):
+        start = 0 if idx == 0 else matches[idx - 1].end()
+        desc_chunk = table_text[start:match.start()]
+        desc_lines = clean_lines(desc_chunk)
+        # Strip table headings and the serial number; retain all wrapped description lines.
+        desc_lines = [
+            re.sub(r"^\d+\s+", "", line).strip()
+            for line in desc_lines
+            if not re.search(r"Product Description|Sr\.|No\.", line, re.I)
+        ]
+        description = " ".join(x for x in desc_lines if x)
+        description = re.sub(r"\s+", " ", description).strip()
         if not description:
             continue
 
-        following = table_text[hsn_match.end():]
-        if idx + 1 < len(hsn_matches):
-            following = following[:hsn_matches[idx + 1].start() - hsn_match.end()]
-        nums = NUMBER.findall(following)
-        if len(nums) < 11:
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(table_text)
+        numeric_block = table_text[match.end():end]
+        nums = [float(x.replace(",", "")) for x in NUM_RE.findall(numeric_block)]
+
+        # Table row fields: Qty, MRP, Rate, Disc, optional CD, Taxable,
+        # CGST %, CGST Amt, SGST %, SGST Amt, Net Amt.
+        if len(nums) >= 11:
+            qty, mrp, rate, disc, cd, taxable, cgst_pct, cgst_amt, sgst_pct, sgst_amt, net = nums[:11]
+        elif len(nums) == 10:
+            qty, mrp, rate, disc, taxable, cgst_pct, cgst_amt, sgst_pct, sgst_amt, net = nums
+            cd = ""
+        else:
             continue
-        vals = [float(x.replace(",", "")) for x in nums[:11]]
-        qty, mrp, rate, disc, cd, taxable, cgst_pct, cgst_amt, sgst_pct, sgst_amt, net = vals
 
         rows.append({
-            "Invoice No": invoice_no,
-            "Invoice Date": invoice_date,
-            "Customer Code": customer_code,
-            "Customer Name": customer_name,
-            "Customer Mobile": customer_mobile,
-            "Customer GSTIN": customer_gstin,
-            "Customer Address": address,
-            "HSN": hsn_match.group(1),
+            "Invoice No": invoice["invoice_no"],
+            "Invoice Date": invoice["invoice_date"],
+            "Customer Code": customer["code"],
+            "Customer Name": customer["name"],
+            "Customer Mobile": customer["mobile"],
+            "Customer GSTIN": customer["gstin"],
+            "Customer Address": customer["address"],
+            "HSN": match.group(1),
             "Item Name": description,
             "Qty": qty,
             "MRP": mrp,
             "Rate": rate,
             "Disc Amt": disc,
-            "CD %": cd if cd != 0 else ("" if re.search(r"\n\s*\n", following[:80]) else cd),
+            "CD %": cd,
             "Taxable Amount": taxable,
             "CGST %": cgst_pct,
             "CGST Amount": cgst_amt,
@@ -110,100 +133,115 @@ def parse_invoice_page(text, page_number):
             "CESS Amount": 0.0,
             "Net Amount": net,
         })
+    return rows
 
+def parse_invoice_page(text, page_number):
+    lines = clean_lines(text)
+    invoice_no = value_after_label(lines, "Invoice No.")
+    invoice_date = value_after_label(lines, "Invoice Date")
+    if not re.fullmatch(r"\d+", invoice_no or ""):
+        invoice_no = ""
+    if not re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", invoice_date or ""):
+        invoice_date = ""
+
+    customer = dict(zip(
+        ["code", "name", "mobile", "gstin", "address"],
+        parse_customer_block(text)
+    ))
+
+    if "Product Description" not in text:
+        return [], f"Page {page_number}: product table heading was not found."
+    table_text = text.split("Product Description", 1)[1]
+    if "TOTAL ( IN WORDS )" in table_text:
+        table_text = table_text.split("TOTAL ( IN WORDS )", 1)[0]
+
+    invoice = {"invoice_no": invoice_no, "invoice_date": invoice_date}
+    rows = parse_product_rows(table_text, invoice, customer)
     if not rows:
         return [], f"Page {page_number}: no product rows could be confidently extracted."
+    if not invoice_no or not invoice_date or not customer["name"]:
+        return rows, f"Page {page_number}: invoice/customer header needs manual review."
     return rows, ""
+
+def make_excel(df):
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df.reindex(columns=COLUMNS).to_excel(writer, sheet_name="Sales_Items", index=False)
+        ws = writer.sheets["Sales_Items"]
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        ws.row_dimensions[1].height = 32
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="17365D")
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        for col in ws.columns:
+            width = min(max(max(len(str(c.value or "")) for c in col) + 2, 12), 34)
+            ws.column_dimensions[col[0].column_letter].width = width
+    return output.getvalue()
 
 def main():
     st.title("📦 Pro Distributor")
     st.header("🧾 Sales PDF Converter")
-    st.caption("Upload sales invoices and combine extracted product rows into one Sales_Items Excel sheet.")
-    st.info("Initial parser is configured for the Venkateshwara Enterprises A4 invoice layout. Review every extracted row before importing.")
+    st.caption("Convert sales invoices into one Excel file with the approved Sales_Items sheet.")
+    st.info("Upload selectable-text Venkateshwara Enterprises A4 invoice PDFs. Check the preview carefully before using the Excel for import.")
 
     uploaded = st.file_uploader(
         "Upload one PDF containing multiple invoices, or select multiple PDFs",
-        type=["pdf"],
-        accept_multiple_files=True
+        type=["pdf"], accept_multiple_files=True
     )
 
-    if uploaded:
-        total_mb = sum(f.size for f in uploaded) / (1024 * 1024)
-        st.write(f"**Files selected:** {len(uploaded)}  |  **Total size:** {total_mb:.1f} MB")
+    if uploaded and st.button("Extract invoices", type="primary"):
+        all_rows, warnings = [], []
+        total_pages = 0
+        opened = []
+        for file in uploaded:
+            try:
+                doc = fitz.open(stream=file.getvalue(), filetype="pdf")
+                opened.append((file.name, doc))
+                total_pages += len(doc)
+            except Exception as exc:
+                warnings.append(f"{file.name}: Could not open PDF: {exc}")
 
-        if st.button("Extract invoices", type="primary"):
-            all_rows = []
-            warnings = []
-            progress = st.progress(0)
-            total_pages = 0
+        progress = st.progress(0)
+        done = 0
+        for filename, doc in opened:
+            for page_index, page in enumerate(doc):
+                page_text = page.get_text("text")
+                if not page_text.strip():
+                    warnings.append(f"{filename}, page {page_index + 1}: scanned/image PDF; OCR is not enabled yet.")
+                else:
+                    rows, warning = parse_invoice_page(page_text, page_index + 1)
+                    for row in rows:
+                        all_rows.append(row)
+                    if warning:
+                        warnings.append(f"{filename}, page {page_index + 1}: {warning}")
+                done += 1
+                progress.progress(done / max(total_pages, 1))
 
-            docs = []
-            for file in uploaded:
-                try:
-                    doc = fitz.open(stream=file.getvalue(), filetype="pdf")
-                    docs.append((file.name, doc))
-                    total_pages += len(doc)
-                except Exception as exc:
-                    warnings.append(f"{file.name}: could not open PDF ({exc}).")
-
-            processed = 0
-            for filename, doc in docs:
-                for page_index, page in enumerate(doc):
-                    page_text = page.get_text("text")
-                    if not page_text.strip():
-                        warnings.append(f"{filename}, page {page_index + 1}: no selectable text found. Scanned PDF OCR is not enabled in this first version.")
-                    else:
-                        rows, warning = parse_invoice_page(page_text, page_index + 1)
-                        if rows:
-                            for row in rows:
-                                row["Source PDF"] = filename
-                            all_rows.extend(rows)
-                        if warning:
-                            warnings.append(f"{filename}: {warning}")
-                    processed += 1
-                    progress.progress(processed / max(total_pages, 1))
-
-            st.session_state["sales_rows"] = all_rows
-            st.session_state["sales_warnings"] = warnings
+        st.session_state["sales_rows"] = all_rows
+        st.session_state["sales_warnings"] = warnings
 
     rows = st.session_state.get("sales_rows", [])
     warnings = st.session_state.get("sales_warnings", [])
-
     if warnings:
-        with st.expander(f"Warnings ({len(warnings)})", expanded=True):
+        with st.expander(f"Review warnings ({len(warnings)})", expanded=True):
             for warning in warnings:
                 st.warning(warning)
 
     if rows:
-        df = pd.DataFrame(rows)
-        # Keep exactly the approved import columns in the exported workbook.
-        df = df.reindex(columns=COLUMNS)
-        st.success(f"Extracted {len(df)} product rows. Review and edit before downloading.")
-        edited = st.data_editor(df, use_container_width=True, num_rows="dynamic", key="sales_editor")
-        output = BytesIO()
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            edited.to_excel(writer, sheet_name="Sales_Items", index=False)
-            ws = writer.sheets["Sales_Items"]
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
-            for cell in ws[1]:
-                cell.font = cell.font.copy(bold=True, color="FFFFFF")
-                cell.fill = __import__("openpyxl").styles.PatternFill("solid", fgColor="17365D")
-                cell.alignment = __import__("openpyxl").styles.Alignment(wrap_text=True, vertical="center")
-            for col in ws.columns:
-                letter = col[0].column_letter
-                width = min(max(max(len(str(c.value or "")) for c in col) + 2, 12), 32)
-                ws.column_dimensions[letter].width = width
-
+        df = pd.DataFrame(rows).reindex(columns=COLUMNS)
+        st.success(f"Extracted {len(df)} product rows. Review the data before downloading.")
+        edited = st.data_editor(df, use_container_width=True, num_rows="dynamic", key="sales_preview")
         st.download_button(
             "⬇️ Download Sales_Items Excel",
-            data=output.getvalue(),
+            data=make_excel(edited),
             file_name="Pro_Distributor_Sales_Items.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary"
         )
     elif uploaded:
-        st.caption("Click **Extract invoices** to begin.")
+        st.caption("No product rows extracted yet. Check the warnings above.")
 
 if __name__ == "__main__":
     main()
