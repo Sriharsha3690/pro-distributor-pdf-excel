@@ -189,44 +189,61 @@ def parse_pil_page(page, filename, page_no):
 
 
 def parse_dettol_page(page, filename, page_no):
-    """Dedicated parser for the Dettol invoice layout (22-page sample format)."""
+    """Coordinate-based parser for the Dettol invoice layout."""
     words = page.get_text("words")
-    full_text = page.get_text("text")
     out, warnings = [], []
 
-    inv_no = first_match(r"Invoice\s*No\s*:?\s*(\d{3,})", full_text)
-    inv_date = first_match(r"Date\s*:?\s*(\d{2}[/-]\d{2}[/-]\d{4})", full_text)
-    if inv_date:
-        inv_date = inv_date.replace("-", "/")
+    def value_right(anchor_text, y_tol=3.0, x_min=None):
+        anchors = [w for w in words if w[4].strip().lower() == anchor_text.lower()]
+        for anchor in anchors:
+            y = mid_y(anchor)
+            if x_min is not None and anchor[0] < x_min:
+                continue
+            right = [w for w in words if abs(mid_y(w)-y) <= y_tol and w[0] > anchor[2] + 2]
+            value = join_words(right)
+            if value:
+                return value
+        return ""
 
-    # Customer and contact details from the consignee block.
-    customer_name = first_match(r"Name\s*:?\s*([^\n]+)", full_text)
-    customer_name = re.sub(r"^(?:To\s*:?\s*)", "", customer_name, flags=re.I).strip()
-    mobile = first_match(r"Contact\s*No\s*:?\s*(\d{10})", full_text)
-    gst_matches = re.findall(r"\b\d{2}[A-Z0-9]{13}\b", full_text.upper())
+    # In this layout values are positioned to the right of their printed labels.
+    invoice_no = value_right("Invoice")
+    invoice_no = first_match(r"(\d{3,})", invoice_no)
+    invoice_date = value_right("Date")
+    invoice_date = first_match(r"(\d{2}[/-]\d{2}[/-]\d{4})", invoice_date)
+    if invoice_date:
+        invoice_date = invoice_date.replace("-", "/")
+
+    # Salesman label is a three-word heading; take the value to its right.
+    sales_anchor = next((w for w in words if w[4].lower() == "sales"), None)
+    salesman = ""
+    if sales_anchor:
+        y = mid_y(sales_anchor)
+        vals = [w for w in words if abs(mid_y(w)-y) <= 3 and w[0] > 60]
+        salesman = join_words(vals).strip(" :")
+
+    # Beat/Market and consignee Name are separate right-hand label/value pairs.
+    beat_anchor = next((w for w in words if w[4].lower() == "beat"), None)
+    beat = ""
+    if beat_anchor:
+        y = mid_y(beat_anchor)
+        beat = join_words([w for w in words if abs(mid_y(w)-y) <= 3 and w[0] > beat_anchor[2]+2])
+        beat = re.sub(r"^Market\s*:?\s*", "", beat, flags=re.I).strip(" :")
+
+    name_anchor = next((w for w in words if w[4].lower() == "name" and w[0] > 230), None)
+    customer_name = ""
+    if name_anchor:
+        y = mid_y(name_anchor)
+        customer_name = join_words([w for w in words if abs(mid_y(w)-y) <= 3 and w[0] > name_anchor[2]+2]).strip(" :")
+
+    mobile = value_right("No", x_min=395)
+    mobile = first_match(r"(\d{10})", mobile)
+    gst_matches = re.findall(r"\b\d{2}[A-Z0-9]{13}\b", page.get_text("text").upper())
     gst_matches = [g for g in gst_matches if g != "36AIKPP6111D1ZG"]
     gstin = gst_matches[0] if gst_matches else ""
 
-    salesman = ""
-    m = re.search(r"Sales\s*Man\s*Name\s*:?\s*([^\n]*)\n?\s*([A-Z][A-Z0-9 ._-]{2,})", full_text, re.I)
-    if m:
-        salesman = (m.group(2) or m.group(1)).strip(" :")
-    # Beat / Market value is laid out before its label in this PDF.
-    beat = ""
-    for w in words:
-        if w[4].lower() == "market":
-            y = mid_y(w)
-            left = [x for x in words if abs(mid_y(x)-y) < 3 and x[2] < w[0]-2]
-            candidate = join_words(left)
-            if candidate and not re.search(r"^(?:Telangana|State|36)$", candidate, re.I):
-                beat = candidate.split()[-1] if len(candidate.split()) == 1 else candidate
-                break
-    if not beat:
-        beat = first_match(r"\n\s*([A-Z][A-Z0-9 ]{2,})\s*\nTelangana\s*\nBeat\s*/\s*Market", full_text)
-
-    # Product rows are anchored by the 8-digit HSN in the left-most HSN column.
-    hsn_words = [w for w in words if 28 <= center(w) < 53
-                 and re.fullmatch(r"\d{8}", w[4]) and 110 <= mid_y(w) <= 255]
+    # Product rows: HSN can be 6 or 8 digits in this supplier's invoices.
+    hsn_words = [w for w in words if 20 <= center(w) < 55
+                 and re.fullmatch(r"\d{6,8}", w[4]) and 110 <= mid_y(w) <= 300]
     row_ys = []
     for w in sorted(hsn_words, key=lambda z: mid_y(z)):
         y = mid_y(w)
@@ -238,17 +255,13 @@ def parse_dettol_page(page, filename, page_no):
 
     for row_idx, y in enumerate(row_ys, start=1):
         row = words_on_line(words, y, tol=3.0)
-        hsn = next((w[4] for w in row if 28 <= center(w) < 53 and re.fullmatch(r"\d{8}", w[4])), "")
+        hsn = next((w[4] for w in row if 20 <= center(w) < 55 and re.fullmatch(r"\d{6,8}", w[4])), "")
         desc = [w for w in row if 82 <= center(w) < 205]
         item_name = join_words(desc)
-        # Remove serial number if it appears in the description band.
-        item_name = re.sub(r"^\d+\s+", "", item_name).strip()
         if not hsn or not item_name:
-            warnings.append(f"Page {page_no}, item {row_idx}: description or HSN not detected")
             continue
-
-        mrp = band(row, 215, 250)
-        cases = band(row, 250, 278)
+        mrp = band(row, 215, 248)
+        cases = band(row, 248, 278)
         pcs = band(row, 278, 315)
         rate = band(row, 315, 355)
         scheme_other = band(row, 395, 435)
@@ -256,9 +269,8 @@ def parse_dettol_page(page, filename, page_no):
         cgst_pct = band(row, 470, 490)
         sgst_pct = band(row, 490, 515)
         total = band(row, 555, 590)
-
         out.append({
-            "Invoice No": inv_no, "Invoice Date": inv_date,
+            "Invoice No": invoice_no, "Invoice Date": invoice_date,
             "Customer Code": "", "Customer Name": customer_name,
             "Customer Mobile": mobile, "Customer GSTIN": gstin,
             "Route / Beat": beat, "Salesman Name": salesman,
@@ -271,12 +283,13 @@ def parse_dettol_page(page, filename, page_no):
             "_source": f"{filename} / page {page_no}"
         })
 
-    if not out:
-        warnings.append(f"Page {page_no}: no Dettol invoice item rows detected")
-    if not inv_no:
+    if not invoice_no:
         warnings.append(f"Page {page_no}: invoice number not detected")
-    if not inv_date:
+    if not invoice_date:
         warnings.append(f"Page {page_no}: invoice date not detected")
+    # Continuation pages legitimately contain no product rows.
+    if not out and "Page 2 of 2" not in page.get_text("text"):
+        warnings.append(f"Page {page_no}: no Dettol invoice item rows detected")
     return out, warnings
 
 
