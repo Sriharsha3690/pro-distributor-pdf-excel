@@ -71,10 +71,130 @@ def label_value(text, label, next_label=None):
     return first_match(pat, text)
 
 
+
+def right_of_label(words, label, y_tol=3.0):
+    """Return text to the right of a header label on the same visual line."""
+    candidates = [w for w in words if w[4].strip().lower() == label.lower()]
+    if not candidates:
+        return ""
+    lab = candidates[0]
+    y = mid_y(lab)
+    right = [w for w in words if abs(mid_y(w) - y) <= y_tol and w[0] > lab[2] + 2]
+    return join_words(right)
+
+
+def parse_pil_page(page, filename, page_no):
+    """Parser for the PIL-style invoice with Product Description / Qty columns."""
+    words = page.get_text("words")
+    full_text = page.get_text("text")
+    out, warnings = [], []
+
+    # In this layout the value follows the Invoice No/Date labels in the header
+    # text block, but PDF reading order can place both labels before both values.
+    inv_match = re.search(
+        r"Invoice\s*No\.?[\s\S]{0,180}?\b(\d{3,})\b\s+(\d{2}[/-]\d{2}[/-]\d{4})",
+        full_text, re.I
+    )
+    inv_no = inv_match.group(1) if inv_match else ""
+    inv_date = inv_match.group(2).replace("-", "/") if inv_match else ""
+    if not inv_no:
+        warnings.append(f"Page {page_no}: invoice number not found")
+    if not inv_date:
+        warnings.append(f"Page {page_no}: invoice date not found")
+
+    customer_name, customer_code = "", ""
+    m = re.search(r"Details of Consignee.*?\n\s*(.*?)\s*\(([A-Z0-9]{4,})\)", full_text, re.I | re.S)
+    if m:
+        customer_name, customer_code = re.sub(r"\s+", " ", m.group(1)).strip(), m.group(2).strip()
+    if not customer_name:
+        m = re.search(r"Details of Receiver.*?\n\s*(.*?)\s*\(([A-Z0-9]{4,})\)", full_text, re.I | re.S)
+        if m:
+            customer_name, customer_code = re.sub(r"\s+", " ", m.group(1)).strip(), m.group(2).strip()
+
+    gstin = ""
+    # Customer GSTIN is the GSTIN nearest the consignee block, not the firm's GSTIN.
+    gst_matches = re.findall(r"\b\d{2}[A-Z0-9]{13}\b", full_text.upper())
+    gst_matches = [g for g in gst_matches if g != "36AIKPP6111D1ZG"]
+    if gst_matches:
+        gstin = gst_matches[0]
+
+    phones = re.findall(r"(?<!\d)\d{10}(?!\d)", full_text)
+    phones = [x for x in phones if x != "9030240004"]
+    mobile = phones[0] if phones else ""
+
+    # Salesman and Beat Name are aligned horizontally with their values.
+    salesman = right_of_label(words, "Salesman")
+    beat = right_of_label(words, "Beat")
+    # Remove a possible trailing label fragment; never treat a 10-digit phone as a route.
+    salesman = re.sub(r"\s+", " ", salesman).strip(" :")
+    beat = re.sub(r"\s+", " ", beat).strip(" :")
+    beat = re.sub(r"^Name\s*:?\s*", "", beat, flags=re.I).strip()
+    if re.fullmatch(r"\d{10}", beat):
+        beat = ""
+
+    # Product rows are anchored by the 8-digit HSN value in the HSN Code column.
+    # The summary table uses a different x-position, so it is excluded.
+    hsn_words = [w for w in words if 180 <= center(w) < 225
+                 and re.fullmatch(r"\d{8}", w[4]) and 220 <= mid_y(w) <= 700]
+    row_ys = []
+    for w in sorted(hsn_words, key=lambda z: mid_y(z)):
+        y = mid_y(w)
+        if not any(abs(y - old) < 4 for old in row_ys):
+            row_ys.append(y)
+
+    def band_value(row_words, lo, hi):
+        return clean_number(join_words([w for w in row_words if lo <= center(w) < hi]))
+
+    for idx, y in enumerate(row_ys):
+        row = [w for w in words if abs(mid_y(w) - y) <= 3.2]
+        hsn = next((w[4] for w in row if 180 <= center(w) < 225 and re.fullmatch(r"\d{8}", w[4])), "")
+        desc_words = [w for w in words if 35 <= center(w) < 180 and abs(mid_y(w) - y) <= 7.0]
+        item_name = join_words(desc_words)
+        # Remove leading serial number from the description.
+        item_name = re.sub(r"^\d+\s+", "", item_name).strip()
+        if not item_name or not hsn:
+            warnings.append(f"Page {page_no}, row {idx+1}: product description/HSN unclear")
+            continue
+
+        qty = band_value(row, 235, 262)
+        mrp = band_value(row, 262, 294)
+        rate = band_value(row, 294, 336)
+        disc = band_value(row, 336, 362)
+        cd_pct = band_value(row, 362, 394)
+        taxable = band_value(row, 394, 424)
+        cgst_pct = band_value(row, 424, 452)
+        cgst_amt = band_value(row, 452, 480)
+        sgst_pct = band_value(row, 480, 510)
+        sgst_amt = band_value(row, 510, 545)
+        net_amt = band_value(row, 545, 590)
+
+        out.append({
+            "Invoice No": inv_no, "Invoice Date": inv_date,
+            "Customer Code": customer_code, "Customer Name": customer_name,
+            "Customer Mobile": mobile, "Customer GSTIN": gstin,
+            "Route / Beat": beat, "Salesman Name": salesman,
+            "HSN": hsn, "Item Name": item_name,
+            "Qty": qty, "MRP": mrp, "Rate": rate,
+            "Disc Amt": disc, "CD %": cd_pct,
+            "Taxable Amount": taxable, "CGST %": cgst_pct,
+            "CGST Amount": cgst_amt, "SGST %": sgst_pct,
+            "SGST Amount": sgst_amt, "Net Amount": net_amt,
+            "_source": f"{filename} / page {page_no}"
+        })
+
+    if not out:
+        warnings.append(f"Page {page_no}: no PIL-style item rows detected")
+    return out, warnings
+
+
 def parse_page(page, filename, page_no):
     words = page.get_text("words")
     full_text = page.get_text("text")
     out, warnings = [], []
+
+    # Detect the user's PIL invoice format and use its own table geometry.
+    if "Product Description" in full_text and "Details of Consignee" in full_text:
+        return parse_pil_page(page, filename, page_no)
 
     # Invoice number/date are read from labels, avoiding hard-coded page positions.
     inv_no = first_match(r"Invoice No\.?\s*:?\s*(\d{3,})", full_text)
@@ -231,6 +351,7 @@ def to_final_template(raw_df):
         "phone no": "Customer Mobile",
         "gst no": "Customer GSTIN",
         "item name": "Item Name",
+        "pcs": "Qty",
         "mrp": "MRP",
         "rate": "Rate",
         "scheme amt": "Disc Amt",
@@ -245,9 +366,9 @@ def to_final_template(raw_df):
     for target, source in mapping.items():
         if source in raw_df.columns:
             result[target] = raw_df[source]
-    # These fields are not reliably available in every currently supported PDF
-    # layout. Keep them blank instead of guessing or copying unrelated values.
-    for col in ["item code", "cases", "pcs", "free", "scheme %", "CD AMOUNT"]:
+    # Item code, case quantity, free quantity and percentage scheme are not present
+    # in this PDF table. Keep them blank rather than guessing. Qty is PCS only.
+    for col in ["item code", "cases", "free", "scheme %", "CD AMOUNT"]:
         result[col] = ""
     return result.fillna("")
 
@@ -297,7 +418,7 @@ if "sales_records" in st.session_state:
         edited = st.data_editor(df[COLUMNS], use_container_width=True, hide_index=True, num_rows="dynamic", key="sales_editor")
         st.write(f"Detected **{len(edited)} product rows** from the uploaded PDFs.")
         critical = ["bill date", "manual bill no", "customer name", "item name", "mrp", "rate", "taxable amt", "TOTAL"]
-        st.warning("Some fields are left blank when the current PDF parser cannot identify them reliably: item code, cases, pcs, free quantity, scheme %, and cash discount amount. Fill these from the PDF during review. Do not assume blank means zero.")
+        st.warning("Some fields remain blank when they are not provided by the PDF: item code, cases, free quantity, scheme %, and cash discount amount. PDF Qty is mapped to pcs only. Fill these from the PDF during review. Do not assume blank means zero.")
         missing = {c: int(edited[c].fillna("").astype(str).str.strip().eq("").sum()) for c in critical}
         missing = {k:v for k,v in missing.items() if v}
         if missing:
