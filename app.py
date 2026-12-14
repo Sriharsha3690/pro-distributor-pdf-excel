@@ -187,6 +187,99 @@ def parse_pil_page(page, filename, page_no):
     return out, warnings
 
 
+
+def parse_dettol_page(page, filename, page_no):
+    """Dedicated parser for the Dettol invoice layout (22-page sample format)."""
+    words = page.get_text("words")
+    full_text = page.get_text("text")
+    out, warnings = [], []
+
+    inv_no = first_match(r"Invoice\s*No\s*:?\s*(\d{3,})", full_text)
+    inv_date = first_match(r"Date\s*:?\s*(\d{2}[/-]\d{2}[/-]\d{4})", full_text)
+    if inv_date:
+        inv_date = inv_date.replace("-", "/")
+
+    # Customer and contact details from the consignee block.
+    customer_name = first_match(r"Name\s*:?\s*([^\n]+)", full_text)
+    customer_name = re.sub(r"^(?:To\s*:?\s*)", "", customer_name, flags=re.I).strip()
+    mobile = first_match(r"Contact\s*No\s*:?\s*(\d{10})", full_text)
+    gst_matches = re.findall(r"\b\d{2}[A-Z0-9]{13}\b", full_text.upper())
+    gst_matches = [g for g in gst_matches if g != "36AIKPP6111D1ZG"]
+    gstin = gst_matches[0] if gst_matches else ""
+
+    salesman = ""
+    m = re.search(r"Sales\s*Man\s*Name\s*:?\s*([^\n]*)\n?\s*([A-Z][A-Z0-9 ._-]{2,})", full_text, re.I)
+    if m:
+        salesman = (m.group(2) or m.group(1)).strip(" :")
+    # Beat / Market value is laid out before its label in this PDF.
+    beat = ""
+    for w in words:
+        if w[4].lower() == "market":
+            y = mid_y(w)
+            left = [x for x in words if abs(mid_y(x)-y) < 3 and x[2] < w[0]-2]
+            candidate = join_words(left)
+            if candidate and not re.search(r"^(?:Telangana|State|36)$", candidate, re.I):
+                beat = candidate.split()[-1] if len(candidate.split()) == 1 else candidate
+                break
+    if not beat:
+        beat = first_match(r"\n\s*([A-Z][A-Z0-9 ]{2,})\s*\nTelangana\s*\nBeat\s*/\s*Market", full_text)
+
+    # Product rows are anchored by the 8-digit HSN in the left-most HSN column.
+    hsn_words = [w for w in words if 28 <= center(w) < 53
+                 and re.fullmatch(r"\d{8}", w[4]) and 110 <= mid_y(w) <= 255]
+    row_ys = []
+    for w in sorted(hsn_words, key=lambda z: mid_y(z)):
+        y = mid_y(w)
+        if not any(abs(y-old) < 4 for old in row_ys):
+            row_ys.append(y)
+
+    def band(row, lo, hi):
+        return clean_number(join_words([w for w in row if lo <= center(w) < hi]))
+
+    for row_idx, y in enumerate(row_ys, start=1):
+        row = words_on_line(words, y, tol=3.0)
+        hsn = next((w[4] for w in row if 28 <= center(w) < 53 and re.fullmatch(r"\d{8}", w[4])), "")
+        desc = [w for w in row if 82 <= center(w) < 205]
+        item_name = join_words(desc)
+        # Remove serial number if it appears in the description band.
+        item_name = re.sub(r"^\d+\s+", "", item_name).strip()
+        if not hsn or not item_name:
+            warnings.append(f"Page {page_no}, item {row_idx}: description or HSN not detected")
+            continue
+
+        mrp = band(row, 215, 250)
+        cases = band(row, 250, 278)
+        pcs = band(row, 278, 315)
+        rate = band(row, 315, 355)
+        scheme_other = band(row, 395, 435)
+        taxable = band(row, 435, 470)
+        cgst_pct = band(row, 470, 490)
+        sgst_pct = band(row, 490, 515)
+        total = band(row, 555, 590)
+
+        out.append({
+            "Invoice No": inv_no, "Invoice Date": inv_date,
+            "Customer Code": "", "Customer Name": customer_name,
+            "Customer Mobile": mobile, "Customer GSTIN": gstin,
+            "Route / Beat": beat, "Salesman Name": salesman,
+            "HSN": hsn, "Item Name": item_name,
+            "MRP": mrp, "Cases": cases, "Qty": pcs,
+            "Rate": rate, "Disc Amt": scheme_other,
+            "Taxable Amount": taxable, "CGST %": cgst_pct,
+            "CGST Amount": "", "SGST %": sgst_pct,
+            "SGST Amount": "", "Net Amount": total,
+            "_source": f"{filename} / page {page_no}"
+        })
+
+    if not out:
+        warnings.append(f"Page {page_no}: no Dettol invoice item rows detected")
+    if not inv_no:
+        warnings.append(f"Page {page_no}: invoice number not detected")
+    if not inv_date:
+        warnings.append(f"Page {page_no}: invoice date not detected")
+    return out, warnings
+
+
 def parse_page(page, filename, page_no):
     words = page.get_text("words")
     full_text = page.get_text("text")
@@ -320,7 +413,7 @@ def parse_page(page, filename, page_no):
     return out, warnings
 
 
-def extract_pdfs(uploaded_files):
+def extract_pdfs(uploaded_files, invoice_type='Fevicol Invoice'):
     records, warnings = [], []
     for uploaded in uploaded_files:
         try:
@@ -332,14 +425,17 @@ def extract_pdfs(uploaded_files):
             if not page.get_text("text").strip():
                 warnings.append(f"{uploaded.name}, page {page_no}: scanned page; OCR is not enabled, skipped")
                 continue
-            rows, page_warnings = parse_page(page, uploaded.name, page_no)
+            if invoice_type == "Dettol Invoice":
+                rows, page_warnings = parse_dettol_page(page, uploaded.name, page_no)
+            else:
+                rows, page_warnings = parse_page(page, uploaded.name, page_no)
             records.extend(rows)
             warnings.extend(f"{uploaded.name}: {w}" for w in page_warnings)
     return records, warnings
 
 
 def to_final_template(raw_df):
-    """Map extracted source fields into the approved 26-column worksheet."""
+    """Map extracted source fields into the approved worksheet."""
     result = pd.DataFrame(index=raw_df.index, columns=COLUMNS)
     mapping = {
         "bill date": "Invoice Date",
@@ -352,6 +448,7 @@ def to_final_template(raw_df):
         "gst no": "Customer GSTIN",
         "item name": "Item Name",
         "pcs": "Qty",
+        "cases": "Cases",
         "mrp": "MRP",
         "rate": "Rate",
         "scheme amt": "Disc Amt",
@@ -368,9 +465,9 @@ def to_final_template(raw_df):
     for target, source in mapping.items():
         if source in raw_df.columns:
             result[target] = raw_df[source]
-    # Item code, case quantity, free quantity and percentage scheme are not present
-    # in this PDF table. Keep them blank rather than guessing. Qty is PCS only.
-    for col in ["item code", "cases", "free", "scheme %", "CD AMOUNT"]:
+    # Keep unsupported fields blank. Dettol Case/Piece quantities are mapped separately;
+    # Fevicol/PIL Qty continues to map to pcs only.
+    for col in ["item code", "free", "scheme %", "CD AMOUNT"]:
         result[col] = ""
     return result.fillna("")
 
@@ -399,13 +496,15 @@ def make_excel(df):
 
 
 st.title("Pro Distributor – PDF to Excel Converter")
-st.caption("Sales invoice converter · Exact 25-column approved worksheet")
-st.info("Upload text-based sales invoice PDFs. Review extracted rows before downloading. Blank PDF cells are kept blank; values are assigned by their column positions.")
+st.caption("Fevicol and Dettol invoice converters · Same approved Excel worksheet")
+st.info("Choose the invoice format first. Both formats export to the same approved Excel worksheet.")
+invoice_type = st.sidebar.radio("Select invoice format", ["Fevicol Invoice", "Dettol Invoice"])
+st.sidebar.caption("Each format uses its own PDF extraction rules.")
 
 uploaded_files = st.file_uploader("Upload one or more Sales PDF files", type=["pdf"], accept_multiple_files=True)
 if uploaded_files and st.button("Extract Sales Data", type="primary"):
     with st.spinner("Reading invoices and extracting item rows..."):
-        records, warnings = extract_pdfs(uploaded_files)
+        records, warnings = extract_pdfs(uploaded_files, invoice_type)
     st.session_state["sales_records"] = records
     st.session_state["sales_warnings"] = warnings
 
