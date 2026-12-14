@@ -9,13 +9,17 @@ import streamlit as st
 st.set_page_config(page_title="Pro Distributor PDF to Excel", page_icon="📄", layout="wide")
 
 COLUMNS = [
-    "Invoice No", "Invoice Date", "Customer Code", "Customer Name",
-    "Customer Mobile", "Customer GSTIN", "Customer Address",
-    "Route / Beat", "Salesman Name", "HSN", "Item Name", "Qty",
-    "MRP", "Rate", "Disc Amt", "CD %", "Taxable Amount",
-    "CGST %", "CGST Amount", "SGST %", "SGST Amount",
-    "CESS Amount", "Net Amount"
+    "bill date", "manual bill no", "beat\\route", "salesman",
+    "customer code", "customer name", "phone no", "gst no", "item code",
+    "item name", "mrp", "cases", "pcs", "free", "rate", "scheme %",
+    "scheme amt", "cd%", "CD AMOUNT", "taxable amt", "CGST%",
+    "CGSTAMOUNT", "SGST %", "SGST AMOUNT", "TOTAL"
 ]
+
+# Final export columns follow the user's approved worksheet exactly.
+# The parser's intermediate fields are intentionally mapped only where the
+# source PDF provides a matching value. Unknown values remain blank.
+
 
 
 def center(word):
@@ -214,28 +218,65 @@ def extract_pdfs(uploaded_files):
     return records, warnings
 
 
+def to_final_template(raw_df):
+    """Map extracted source fields into the approved 25-column worksheet."""
+    result = pd.DataFrame(index=raw_df.index, columns=COLUMNS)
+    mapping = {
+        "bill date": "Invoice Date",
+        "manual bill no": "Invoice No",
+        "beat\\route": "Route / Beat",
+        "salesman": "Salesman Name",
+        "customer code": "Customer Code",
+        "customer name": "Customer Name",
+        "phone no": "Customer Mobile",
+        "gst no": "Customer GSTIN",
+        "item name": "Item Name",
+        "mrp": "MRP",
+        "rate": "Rate",
+        "scheme amt": "Disc Amt",
+        "cd%": "CD %",
+        "taxable amt": "Taxable Amount",
+        "CGST%": "CGST %",
+        "CGSTAMOUNT": "CGST Amount",
+        "SGST %": "SGST %",
+        "SGST AMOUNT": "SGST Amount",
+        "TOTAL": "Net Amount",
+    }
+    for target, source in mapping.items():
+        if source in raw_df.columns:
+            result[target] = raw_df[source]
+    # These fields are not reliably available in every currently supported PDF
+    # layout. Keep them blank instead of guessing or copying unrelated values.
+    for col in ["item code", "cases", "pcs", "free", "scheme %", "CD AMOUNT"]:
+        result[col] = ""
+    return result.fillna("")
+
+
 def make_excel(df):
     buffer = BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        df[COLUMNS].to_excel(writer, index=False, sheet_name="Sales_Items")
-        ws = writer.book["Sales_Items"]
+        df[COLUMNS].to_excel(writer, index=False, sheet_name="Sheet1")
+        ws = writer.book["Sheet1"]
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
         ws.row_dimensions[1].height = 34
+        from openpyxl.styles import Font, PatternFill, Alignment
+        from openpyxl.utils import get_column_letter
         for cell in ws[1]:
-            cell.font = __import__("openpyxl").styles.Font(bold=True, color="FFFFFF")
-            cell.fill = __import__("openpyxl").styles.PatternFill("solid", fgColor="1F4E78")
-            cell.alignment = __import__("openpyxl").styles.Alignment(horizontal="center", vertical="center", wrap_text=True)
-        widths = [12,14,14,32,16,20,40,20,28,13,40,10,12,12,12,10,16,10,14,10,14,12,14]
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1F4E78")
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        widths = [13, 15, 20, 24, 15, 30, 15, 20, 14, 36, 12, 10, 10, 10, 12, 12, 14, 10, 14, 15, 10, 14, 10, 14, 14]
         for i, width in enumerate(widths, start=1):
-            ws.column_dimensions[__import__("openpyxl").utils.get_column_letter(i)].width = width
+            ws.column_dimensions[get_column_letter(i)].width = width
         ws.sheet_view.showGridLines = False
     buffer.seek(0)
     return buffer
 
 
+
 st.title("Pro Distributor – PDF to Excel Converter")
-st.caption("Sales invoice converter · One Excel sheet: Sales_Items")
+st.caption("Sales invoice converter · Exact 25-column approved worksheet")
 st.info("Upload text-based sales invoice PDFs. Review extracted rows before downloading. Blank PDF cells are kept blank; values are assigned by their column positions.")
 
 uploaded_files = st.file_uploader("Upload one or more Sales PDF files", type=["pdf"], accept_multiple_files=True)
@@ -251,13 +292,12 @@ if "sales_records" in st.session_state:
     st.divider()
     st.subheader("Extraction review")
     if records:
-        df = pd.DataFrame(records)
-        for col in COLUMNS:
-            if col not in df.columns:
-                df[col] = ""
+        raw_df = pd.DataFrame(records)
+        df = to_final_template(raw_df)
         edited = st.data_editor(df[COLUMNS], use_container_width=True, hide_index=True, num_rows="dynamic", key="sales_editor")
         st.write(f"Detected **{len(edited)} product rows** from the uploaded PDFs.")
-        critical = ["Invoice No", "Invoice Date", "Customer Name", "HSN", "Item Name", "Qty", "MRP", "Rate", "Taxable Amount", "Net Amount"]
+        critical = ["bill date", "manual bill no", "customer name", "item name", "mrp", "rate", "taxable amt", "TOTAL"]
+        st.warning("Some fields are left blank when the current PDF parser cannot identify them reliably: item code, cases, pcs, free quantity, scheme %, and cash discount amount. Fill these from the PDF during review. Do not assume blank means zero.")
         missing = {c: int(edited[c].fillna("").astype(str).str.strip().eq("").sum()) for c in critical}
         missing = {k:v for k,v in missing.items() if v}
         if missing:
@@ -267,7 +307,7 @@ if "sales_records" in st.session_state:
         confirm = st.checkbox("I checked the extracted rows against the original PDF and confirm they are correct.")
         if confirm:
             st.download_button(
-                "Download Sales_Items.xlsx", data=make_excel(edited),
+                "Download Pro_Distributor_Sales_Items.xlsx", data=make_excel(edited),
                 file_name="Pro_Distributor_Sales_Items.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary"
