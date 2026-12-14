@@ -6,7 +6,7 @@ import fitz
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="Pro Distributor PDF to Excel", page_icon="📄", layout="wide")
+st.set_page_config(page_title="Distro Pro – PDF to Excel", page_icon="📄", layout="wide")
 
 COLUMNS = [
     "bill date", "BILL NO", "manual bill no", "beat\\route", "salesman",
@@ -508,51 +508,88 @@ def make_excel(df):
 
 
 
-st.title("Pro Distributor – PDF to Excel Converter")
-st.caption("Fevicol and Dettol invoice converters · Same approved Excel worksheet")
-st.info("Choose the invoice format first. Both formats export to the same approved Excel worksheet.")
-invoice_type = st.sidebar.radio("Select invoice format", ["Fevicol Invoice", "Dettol Invoice"])
-st.sidebar.caption("Each format uses its own PDF extraction rules.")
+st.title("Distro Pro – PDF to Excel Converter")
+st.caption("Fevicol and Dettol invoice converters · Separate workflows · Same approved Excel worksheet")
+st.info("Choose the invoice format first. Each format has its own upload, extraction review and Excel export.")
 
-uploaded_files = st.file_uploader("Upload one or more Sales PDF files", type=["pdf"], accept_multiple_files=True)
-if uploaded_files and st.button("Extract Sales Data", type="primary"):
-    with st.spinner("Reading invoices and extracting item rows..."):
+invoice_type = st.sidebar.radio(
+    "Select invoice format",
+    ["Fevicol Invoice", "Dettol Invoice"],
+    key="selected_invoice_format",
+)
+st.sidebar.caption("Each format uses its own PDF extraction rules and separate review data.")
+
+# Keep the two workflows isolated. When the user switches formats, discard the
+# previous workflow's active extraction so its review/export cannot reappear.
+previous_type = st.session_state.get("active_invoice_type")
+if previous_type != invoice_type:
+    # Remove the active extraction and both upload widgets' stored values so
+    # switching away and back cannot resurrect an older PDF or review table.
+    for key in (
+        "active_sales_records", "active_sales_warnings", "sales_confirmed",
+        "sales_editor_fevi", "sales_editor_dettol",
+        "pdf_upload_fevi", "pdf_upload_dettol",
+        "confirm_fevi", "confirm_dettol",
+    ):
+        st.session_state.pop(key, None)
+    st.session_state["active_invoice_type"] = invoice_type
+
+format_key = "fevi" if invoice_type == "Fevicol Invoice" else "dettol"
+uploader_key = f"pdf_upload_{format_key}"
+uploaded_files = st.file_uploader(
+    f"Upload {invoice_type} PDF file(s)",
+    type=["pdf"],
+    accept_multiple_files=True,
+    key=uploader_key,
+)
+
+if uploaded_files and st.button("Extract Sales Data", type="primary", key=f"extract_{format_key}"):
+    with st.spinner(f"Reading {invoice_type} and extracting item rows..."):
         records, warnings = extract_pdfs(uploaded_files, invoice_type)
-    st.session_state["sales_records"] = records
-    st.session_state["sales_warnings"] = warnings
+    st.session_state["active_sales_records"] = records
+    st.session_state["active_sales_warnings"] = warnings
+    st.session_state["sales_confirmed"] = False
 
-if "sales_records" in st.session_state:
-    records = st.session_state["sales_records"]
-    warnings = st.session_state.get("sales_warnings", [])
+if st.session_state.get("active_invoice_type") == invoice_type and "active_sales_records" in st.session_state:
+    records = st.session_state["active_sales_records"]
+    warnings = st.session_state.get("active_sales_warnings", [])
     st.divider()
-    st.subheader("Extraction review")
+    st.subheader(f"{invoice_type} – Extraction review")
     if records:
         raw_df = pd.DataFrame(records)
         df = to_final_template(raw_df)
-        edited = st.data_editor(df[COLUMNS], use_container_width=True, hide_index=True, num_rows="dynamic", key="sales_editor")
-        st.write(f"Detected **{len(edited)} product rows** from the uploaded PDFs.")
+        edited = st.data_editor(
+            df[COLUMNS], use_container_width=True, hide_index=True,
+            num_rows="dynamic", key=f"sales_editor_{format_key}"
+        )
+        st.write(f"Detected **{len(edited)} product rows** from the {invoice_type} PDF(s).")
+        st.warning("Some fields remain blank when they are not provided by the PDF: item code, cases, free quantity, scheme %, and cash discount amount. Review these against the original PDF. Do not assume blank means zero.")
         critical = ["bill date", "manual bill no", "customer name", "item name", "mrp", "rate", "taxable amt", "TOTAL"]
-        st.warning("Some fields remain blank when they are not provided by the PDF: item code, cases, free quantity, scheme %, and cash discount amount. PDF Qty is mapped to pcs only. Fill these from the PDF during review. Do not assume blank means zero.")
         missing = {c: int(edited[c].fillna("").astype(str).str.strip().eq("").sum()) for c in critical}
-        missing = {k:v for k,v in missing.items() if v}
+        missing = {k: v for k, v in missing.items() if v}
         if missing:
-            st.warning("Review missing required fields: " + ", ".join(f"{k}: {v}" for k,v in missing.items()))
+            st.warning("Review missing required fields: " + ", ".join(f"{k}: {v}" for k, v in missing.items()))
         else:
             st.success("Required fields are populated. Verify every invoice against its PDF before downloading.")
-        confirm = st.checkbox("I checked the extracted rows against the original PDF and confirm they are correct.")
+        confirm = st.checkbox(
+            f"I checked the {invoice_type} rows against the original PDF and confirm they are correct.",
+            key=f"confirm_{format_key}"
+        )
         if confirm:
             st.download_button(
-                "Download Pro_Distributor_Sales_Items.xlsx", data=make_excel(edited),
-                file_name="Pro_Distributor_Sales_Items.xlsx",
+                f"Download {format_key.upper()}_Distro_Pro_Sales_Items.xlsx",
+                data=make_excel(edited),
+                file_name=f"{format_key.upper()}_Distro_Pro_Sales_Items.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary"
+                type="primary",
+                key=f"download_{format_key}"
             )
         else:
             st.caption("Download is enabled only after you confirm the reviewed data.")
     else:
-        st.error("No item rows were extracted. This PDF may be scanned or use an unsupported layout.")
+        st.error(f"No {invoice_type} item rows were extracted. This PDF may be scanned or use an unsupported layout.")
     if warnings:
-        with st.expander(f"Warnings ({len(warnings)})", expanded=True):
+        with st.expander(f"{invoice_type} warnings ({len(warnings)})", expanded=True):
             for warning in warnings:
                 st.write("• " + warning)
 
