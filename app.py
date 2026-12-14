@@ -9,7 +9,7 @@ import streamlit as st
 st.set_page_config(page_title="Pro Distributor PDF to Excel", page_icon="📄", layout="wide")
 
 COLUMNS = [
-    "bill date", "manual bill no", "beat\\route", "salesman",
+    "bill date", "BILL NO", "manual bill no", "beat\\route", "salesman",
     "customer code", "customer name", "phone no", "gst no", "item code",
     "item name", "mrp", "cases", "pcs", "free", "rate", "scheme %",
     "scheme amt", "cd%", "CD AMOUNT", "taxable amt", "CGST%",
@@ -339,7 +339,7 @@ def extract_pdfs(uploaded_files):
 
 
 def to_final_template(raw_df):
-    """Map extracted source fields into the approved 25-column worksheet."""
+    """Map extracted source fields into the approved 26-column worksheet."""
     result = pd.DataFrame(index=raw_df.index, columns=COLUMNS)
     mapping = {
         "bill date": "Invoice Date",
@@ -363,6 +363,8 @@ def to_final_template(raw_df):
         "SGST AMOUNT": "SGST Amount",
         "TOTAL": "Net Amount",
     }
+    # BILL NO is an additional column and must always remain empty.
+    result["BILL NO"] = ""
     for target, source in mapping.items():
         if source in raw_df.columns:
             result[target] = raw_df[source]
@@ -387,7 +389,7 @@ def make_excel(df):
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor="1F4E78")
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        widths = [13, 15, 20, 24, 15, 30, 15, 20, 14, 36, 12, 10, 10, 10, 12, 12, 14, 10, 14, 15, 10, 14, 10, 14, 14]
+        widths = [13, 13, 15, 20, 24, 15, 30, 15, 20, 14, 36, 12, 10, 10, 10, 12, 12, 14, 10, 14, 15, 10, 14, 10, 14, 14]
         for i, width in enumerate(widths, start=1):
             ws.column_dimensions[get_column_letter(i)].width = width
         ws.sheet_view.showGridLines = False
